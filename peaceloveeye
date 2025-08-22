@@ -1,0 +1,266 @@
+import React, { useEffect, useRef, useState } from "react";
+import { motion } from "framer-motion";
+import { Heart, Image as ImageIcon, RefreshCcw, Volume2, VolumeX, Download } from "lucide-react";
+
+// Kiss Clicker — Mobile-friendly web mini-game
+// How it works
+// 1) Upload your couple photo (PNG/JPG). It will be drawn on a canvas.
+// 2) Tap/Click anywhere on the photo => one kiss! 💋
+// 3) Cute heart particles spawn from the tap point, score +1 each tap.
+// 4) Toggle sound, vibration feedback on supported devices, save best.
+
+// --- tiny sound helper using WebAudio (beep + slide = "mwah"-ish) ---
+const useSound = () => {
+  const [muted, setMuted] = useState(false);
+  const ctxRef = useRef<AudioContext | null>(null);
+  useEffect(() => {
+    if (!ctxRef.current) {
+      const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
+      if (AC) ctxRef.current = new AC();
+    }
+  }, []);
+
+  const playKiss = () => {
+    if (muted || !ctxRef.current) return;
+    const ctx = ctxRef.current;
+    const t0 = ctx.currentTime;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = "sine";
+    o.frequency.setValueAtTime(520, t0);
+    o.frequency.exponentialRampToValueAtTime(820, t0 + 0.06);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.3, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.15);
+    o.connect(g);
+    g.connect(ctx.destination);
+    o.start();
+    o.stop(t0 + 0.16);
+  };
+
+  return { muted, toggle: () => setMuted(m => !m), playKiss };
+};
+
+// Heart particle type
+interface Puff { x:number; y:number; vx:number; vy:number; life:number; max:number; size:number; }
+
+export default function App(){
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [img, setImg] = useState<HTMLImageElement | null>(null);
+  const [score, setScore] = useState(0);
+  const [best, setBest] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const sound = useSound();
+
+  const puffs = useRef<Puff[]>([]);
+  const view = useRef({ w: 360, h: 560, dpr: 1 });
+
+  useEffect(() => {
+    const b = Number(localStorage.getItem("kiss_best") || 0);
+    setBest(b);
+  }, []);
+
+  // Resize / DPR
+  useEffect(() => {
+    const el = canvasRef.current; if (!el) return;
+    const onResize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = Math.min(window.innerWidth, 520);
+      const H = Math.min(window.innerHeight - 140, 820);
+      el.width = Math.floor(W * dpr);
+      el.height = Math.floor(H * dpr);
+      el.style.width = W + "px";
+      el.style.height = H + "px";
+      const ctx = el.getContext("2d");
+      if (ctx) ctx.setTransform(dpr,0,0,dpr,0,0);
+      view.current = { w: W, h: H, dpr };
+    };
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Draw loop
+  useEffect(() => {
+    const el = canvasRef.current; if (!el) return;
+    const ctx = el.getContext("2d"); if (!ctx) return;
+
+    const drawHeart = (cx:number, cy:number, s:number, alpha:number) => {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(s, s);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "#ef4444"; // red-ish
+      ctx.beginPath();
+      ctx.moveTo(0, -8);
+      ctx.bezierCurveTo(6, -14, 16, -10, 16, 0);
+      ctx.bezierCurveTo(16, 10, 0, 18, 0, 22);
+      ctx.bezierCurveTo(0, 18, -16, 10, -16, 0);
+      ctx.bezierCurveTo(-16, -10, -6, -14, 0, -8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    };
+
+    let last = performance.now();
+    const step = (t:number)=>{
+      const dt = Math.min(0.032, (t - last)/1000); last = t;
+
+      // background
+      ctx.fillStyle = "#0ea5e9";
+      ctx.fillRect(0,0,view.current.w, view.current.h);
+
+      // draw uploaded image fitted (contain)
+      if (img && loaded){
+        const W = view.current.w, H = view.current.h;
+        const iw = img.naturalWidth, ih = img.naturalHeight;
+        const scale = Math.min(W/iw, H/ih);
+        const dw = iw*scale, dh = ih*scale;
+        const dx = (W - dw)/2, dy = (H - dh)/2;
+        ctx.drawImage(img, dx, dy, dw, dh);
+      } else {
+        // placeholder grid
+        ctx.fillStyle = "#e5e7eb";
+        ctx.fillRect(0,0,view.current.w,view.current.h);
+        ctx.fillStyle = "#9ca3af";
+        ctx.font = "bold 18px ui-sans-serif, system-ui";
+        ctx.fillText("อัปโหลดรูปคู่ของนายก่อนนะ", 16, 32);
+      }
+
+      // animate hearts
+      for (const p of puffs.current){
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy -= 20 * dt; // ease upward
+        p.life += dt;
+      }
+      puffs.current = puffs.current.filter(p => p.life < p.max);
+
+      for (const p of puffs.current){
+        const alpha = 1 - p.life/p.max;
+        const size = p.size * (0.8 + 0.2*alpha);
+        drawHeart(p.x, p.y, size/24, alpha);
+      }
+
+      // UI overlay text
+      ctx.fillStyle = "#111827";
+      ctx.font = "bold 24px ui-sans-serif, system-ui";
+      ctx.fillText(`จุ๊บ: ${score}`, 16, 34);
+      ctx.font = "14px ui-sans-serif, system-ui";
+      ctx.fillText(`สถิติ: ${best}`, 16, 54);
+
+      requestAnimationFrame(step);
+    };
+    const raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [img, loaded, score, best]);
+
+  const spawnKiss = (x:number, y:number) => {
+    // hearts burst
+    for (let i=0;i<8;i++){
+      const ang = Math.random()*Math.PI*2;
+      const sp = 40 + Math.random()*80;
+      puffs.current.push({
+        x, y, vx: Math.cos(ang)*sp, vy: Math.sin(ang)*sp + 30, life:0, max: 0.9 + Math.random()*0.4, size: 18 + Math.random()*16
+      });
+    }
+    setScore(s=>{
+      const ns = s+1;
+      if (ns>best){
+        setBest(ns);
+        localStorage.setItem("kiss_best", String(ns));
+      }
+      return ns;
+    });
+    if (navigator.vibrate) navigator.vibrate(12);
+    sound.playKiss();
+  };
+
+  const handleTap = (e: React.MouseEvent | React.TouchEvent) => {
+    const rect = (e.target as HTMLCanvasElement).getBoundingClientRect();
+    let clientX=0, clientY=0;
+    if ("touches" in e && e.touches.length){
+      clientX = e.touches[0].clientX; clientY = e.touches[0].clientY;
+    } else if ("clientX" in e){
+      // @ts-ignore
+      clientX = e.clientX; clientY = e.clientY;
+    }
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    spawnKiss(x, y);
+  };
+
+  const onFile = (file: File) => {
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => { setImg(im); setLoaded(true); };
+    im.src = url;
+  };
+
+  const saveSnapshot = async () => {
+    try {
+      const el = canvasRef.current; if (!el) return;
+      setSaving(true);
+      const link = document.createElement('a');
+      link.download = 'kiss-clicker.png';
+      link.href = el.toDataURL('image/png');
+      link.click();
+    } finally { setSaving(false); }
+  };
+
+  return (
+    <div className="min-h-screen bg-rose-50 flex flex-col items-center py-4 gap-3 select-none">
+      <div className="w-full max-w-md px-4 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Heart className="text-rose-500" />
+          <h1 className="text-xl font-bold">Kiss Clicker</h1>
+        </div>
+        <div className="flex items-center gap-2">
+          <button onClick={()=>sound.toggle()} className="rounded-2xl bg-white px-3 py-2 shadow">
+            {sound.muted ? <VolumeX size={18}/> : <Volume2 size={18}/>}
+          </button>
+          <button onClick={()=>{setScore(0);}} className="rounded-2xl bg-white px-3 py-2 shadow">
+            <RefreshCcw size={18}/>
+          </button>
+          <button onClick={saveSnapshot} className="rounded-2xl bg-white px-3 py-2 shadow">
+            <Download size={18}/>
+          </button>
+        </div>
+      </div>
+
+      <div className="w-full max-w-md px-3">
+        <div className="rounded-2xl overflow-hidden shadow relative">
+          <canvas
+            ref={canvasRef}
+            className="w-full touch-manipulation bg-black"
+            onMouseDown={handleTap}
+            onTouchStart={handleTap}
+          />
+          {!loaded && (
+            <div className="absolute inset-0 grid place-items-center">
+              <div className="bg-white/80 backdrop-blur rounded-2xl p-5 text-center">
+                <div className="flex items-center justify-center gap-2 mb-2">
+                  <ImageIcon/>
+                  <div className="font-semibold">อัปโหลดรูปคู่</div>
+                </div>
+                <div className="text-xs text-slate-600 mb-3">เลือกรูป JPG/PNG จากเครื่องของนาย (เช่นรูปที่ส่งมา)</div>
+                <label className="inline-block px-4 py-2 rounded-xl bg-rose-500 text-white cursor-pointer shadow">
+                  เลือกรูป
+                  <input type="file" accept="image/*" className="hidden" onChange={(e)=>{
+                    const f = e.target.files?.[0]; if (f) onFile(f);
+                  }}/>
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+        <p className="text-center text-xs text-slate-500 mt-2">แตะบนรูปเพื่อจุ๊บทีละครั้ง กดรัวๆ ก็จุ๊บรัวๆ ❤️</p>
+      </div>
+
+      <motion.div initial={{opacity:0, y:6}} animate={{opacity:1, y:0}} className="text-[11px] text-slate-500">
+        เคล็ดลับ: แตะใกล้ๆ แก้มจะฟีลจุ๊บสุด ๆ ;)
+      </motion.div>
+    </div>
+  );
+}
